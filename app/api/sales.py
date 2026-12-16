@@ -293,3 +293,54 @@ async def create_sale(
         _check_low_stock_after_sale(db, inv, product_name, warehouse_name)
 
     return db_sale
+
+
+@router.patch("/{sale_id}/cancel", response_model=SaleResponse)
+async def cancel_sale(
+    sale_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("sales", "delete")),
+):
+    sale = db.query(Sale).filter(Sale.id == sale_id).first()
+    if not sale:
+        raise HTTPException(status_code=404, detail="Sale not found")
+    if sale.status != "completed":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot cancel sale that is already {sale.status}",
+        )
+
+    warehouse_id = sale.warehouse_id
+    product_ids = [item.product_id for item in sale.sale_items]
+
+    # Branch A: sale has a warehouse_id — restore to that specific warehouse
+    if warehouse_id:
+        inv_rows = db.query(InventoryItem).filter(
+            InventoryItem.product_id.in_(product_ids),
+            InventoryItem.warehouse_id == warehouse_id,
+        ).all()
+        inv_map = {(i.product_id, i.warehouse_id): i for i in inv_rows}
+
+        for item in sale.sale_items:
+            inventory = inv_map.get((item.product_id, warehouse_id))
+            if inventory:
+                inventory.quantity += item.quantity
+
+    # Branch B: no warehouse_id — restore stock to first available warehouse
+    else:
+        for item in sale.sale_items:
+            inventories = (
+                db.query(InventoryItem)
+                .filter(
+                    InventoryItem.product_id == item.product_id,
+                )
+                .order_by(InventoryItem.quantity.asc())
+                .all()
+            )
+            if inventories:
+                inventories[0].quantity += item.quantity
+
+    sale.status = "cancelled"
+    db.commit()
+    db.refresh(sale)
+    return sale

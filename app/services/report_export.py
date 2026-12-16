@@ -12,10 +12,11 @@ XLSX and PDF exports exclude internal ID columns and include the company logo.
 """
 import csv
 import io
-from datetime import date, datetime
+from datetime import date, datetime, timezone as tz_module
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from zoneinfo import ZoneInfo
 
 from fastapi.responses import StreamingResponse
 from reportlab.lib import colors
@@ -235,35 +236,60 @@ def filter_headers(headers: Sequence[str]) -> List[str]:
     return [h for h in headers if h not in XLSX_PDF_EXCLUDED_COLUMNS]
 
 
-def format_date_es(value: Any) -> str:
-    """Format date/datetime to DD/MM/YYYY."""
+def _to_local(value: Any, tz: str):
+    """Interpret a value as UTC and convert it to the user's timezone.
+
+    Report rows carry UTC timestamps (marked with a "Z" suffix). Naive
+    datetimes coming straight from the database are UTC as well, so they
+    are tagged as UTC before converting. Without this conversion an
+    export shows the UTC day instead of the user's local day.
+    """
+    user_tz = ZoneInfo(tz)
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo else value.replace(tzinfo=tz_module.utc)
+    elif isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=tz_module.utc)
+    else:
+        return None
+    return dt.astimezone(user_tz)
+
+
+def format_date_es(value: Any, tz: str = "America/La_Paz") -> str:
+    """Format date/datetime to DD/MM/YYYY in the user's timezone."""
     if value is None:
         return ""
     if isinstance(value, datetime):
-        return value.strftime("%d/%m/%Y")
+        local = _to_local(value, tz)
+        return local.strftime("%d/%m/%Y") if local else value.strftime("%d/%m/%Y")
     if isinstance(value, date):
         return value.strftime("%d/%m/%Y")
     if isinstance(value, str):
         try:
-            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            return dt.strftime("%d/%m/%Y")
+            local = _to_local(value, tz)
+            return local.strftime("%d/%m/%Y") if local else value
         except ValueError:
             return value
     return str(value)
 
 
-def format_datetime_es(value: Any) -> str:
-    """Format datetime to DD/MM/YYYY HH:mm."""
+def format_datetime_es(value: Any, tz: str = "America/La_Paz") -> str:
+    """Format datetime to DD/MM/YYYY HH:mm in the user's timezone."""
     if value is None:
         return ""
     if isinstance(value, datetime):
-        return value.strftime("%d/%m/%Y %H:%M")
+        local = _to_local(value, tz)
+        return local.strftime("%d/%m/%Y %H:%M") if local else value.strftime("%d/%m/%Y %H:%M")
     if isinstance(value, date):
         return value.strftime("%d/%m/%Y")
     if isinstance(value, str):
         try:
-            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            return dt.strftime("%d/%m/%Y %H:%M")
+            local = _to_local(value, tz)
+            return local.strftime("%d/%m/%Y %H:%M") if local else value
         except ValueError:
             return value
     return str(value)
@@ -306,16 +332,21 @@ def translate_value(value: Any, field_name: str = "") -> str:
     return str(value)
 
 
-def format_cell_value(value: Any, field_name: str, report_type: str) -> str:
+def format_cell_value(
+    value: Any,
+    field_name: str,
+    report_type: str,
+    tz: str = "America/La_Paz",
+) -> str:
     """Format a cell value based on its type and field name."""
     if value is None:
         return ""
 
     # Date fields
     if field_name in ("sale_date", "order_date", "last_sale_date"):
-        return format_datetime_es(value)
+        return format_datetime_es(value, tz)
     if "date" in field_name:
-        return format_date_es(value)
+        return format_date_es(value, tz)
 
     # Currency fields
     if report_type in CURRENCY_COLUMNS and field_name in CURRENCY_COLUMNS[report_type]:
@@ -347,6 +378,7 @@ def get_report_description(
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
     warehouse_names: Optional[List[str]] = None,
+    tz: str = "America/La_Paz",
 ) -> List[str]:
     """Generate report description lines."""
     report_titles = {
@@ -380,7 +412,7 @@ def get_report_description(
     else:
         lines.append("Sucursales: Todas las sucursales")
 
-    lines.append(f"Generado: {format_date_es(datetime.now())}")
+    lines.append(f"Generado: {format_date_es(datetime.now(tz_module.utc), tz)}")
 
     return lines
 
@@ -426,6 +458,7 @@ def rows_to_csv_response_enhanced(
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
     warehouse_names: Optional[List[str]] = None,
+    tz: str = "America/La_Paz",
 ) -> StreamingResponse:
     """Enhanced CSV export with Spanish formatting, description, and totals."""
     buffer = io.StringIO()
@@ -434,7 +467,7 @@ def rows_to_csv_response_enhanced(
     buffer.write("\ufeff")
 
     # Write description
-    description_lines = get_report_description(report_type, from_date, to_date, warehouse_names)
+    description_lines = get_report_description(report_type, from_date, to_date, warehouse_names, tz)
     buffer.write(COMPANY_NAME + "\n")
     for line in description_lines:
         buffer.write(line + "\n")
@@ -448,7 +481,7 @@ def rows_to_csv_response_enhanced(
     # Write data rows
     for row in rows:
         writer.writerow([
-            format_cell_value(row.get(h), h, report_type)
+            format_cell_value(row.get(h), h, report_type, tz)
             for h in headers
         ])
 
@@ -457,7 +490,7 @@ def rows_to_csv_response_enhanced(
     if totals:
         buffer.write("\n")
         writer.writerow([
-            format_cell_value(totals.get(h), h, report_type) if totals.get(h) != "TOTALES:" else "TOTALES:"
+            format_cell_value(totals.get(h), h, report_type, tz) if totals.get(h) != "TOTALES:" else "TOTALES:"
             for h in headers
         ])
 
@@ -522,6 +555,7 @@ def rows_to_xlsx_response(
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
     warehouse_names: Optional[List[str]] = None,
+    tz: str = "America/La_Paz",
 ) -> StreamingResponse:
     """Export report as formatted Excel workbook."""
     wb = Workbook()
@@ -539,7 +573,7 @@ def rows_to_xlsx_response(
         ws.add_image(logo, "A1")
 
     # Row 4-7: Description below logo
-    description_lines = get_report_description(report_type, from_date, to_date, warehouse_names)
+    description_lines = get_report_description(report_type, from_date, to_date, warehouse_names, tz)
     for i, line in enumerate(description_lines, start=5):
         cell = ws.cell(row=i, column=1, value=line)
         if i == 5:
@@ -566,13 +600,15 @@ def rows_to_xlsx_response(
 
             # Format value
             if header in ("sale_date", "order_date", "last_sale_date"):
-                if isinstance(value, str):
-                    try:
-                        cell.value = datetime.fromisoformat(value.replace("Z", "+00:00"))
-                    except ValueError:
-                        cell.value = value
-                else:
-                    cell.value = value
+                local = (
+                    _to_local(value, tz)
+                    if isinstance(value, (str, datetime))
+                    else None
+                )
+                # Excel has no timezone concept and openpyxl rejects
+                # tz-aware datetimes, so store the user's local wall clock
+                # with the tzinfo stripped.
+                cell.value = local.replace(tzinfo=None) if local else value
                 cell.number_format = "DD/MM/YYYY HH:MM"
             elif report_type in CURRENCY_COLUMNS and header in CURRENCY_COLUMNS[report_type]:
                 cell.value = float(value) if value else 0
@@ -594,7 +630,12 @@ def rows_to_xlsx_response(
             elif isinstance(value, bool):
                 cell.value = translate_value(value)
             else:
-                cell.value = value
+                # openpyxl cannot store tz-aware datetimes
+                cell.value = (
+                    value.replace(tzinfo=None)
+                    if isinstance(value, datetime) and value.tzinfo
+                    else value
+                )
                 cell.font = DATA_FONT_STYLE
 
             # Alternating row colors
@@ -679,7 +720,12 @@ def _prepare_pdf_data(
     return filtered_headers, filtered_rows
 
 
-def _format_pdf_cell(value: Any, field_name: str, report_type: str) -> Tuple[str, Optional[str]]:
+def _format_pdf_cell(
+    value: Any,
+    field_name: str,
+    report_type: str,
+    tz: str = "America/La_Paz",
+) -> Tuple[str, Optional[str]]:
     """Format a cell value for PDF, returning (text, color)."""
     if field_name == "status":
         text = translate_value(value, field_name)
@@ -687,8 +733,8 @@ def _format_pdf_cell(value: Any, field_name: str, report_type: str) -> Tuple[str
         if color:
             color = f"#{color}"
         return text, color
-    
-    text = format_cell_value(value, field_name, report_type)
+
+    text = format_cell_value(value, field_name, report_type, tz)
     return text, None
 
 
@@ -700,6 +746,7 @@ def rows_to_pdf_response(
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
     warehouse_names: Optional[List[str]] = None,
+    tz: str = "America/La_Paz",
 ) -> StreamingResponse:
     """Export report as formatted PDF."""
     buffer = io.BytesIO()
@@ -759,7 +806,7 @@ def rows_to_pdf_response(
     title = report_titles.get(report_type, "Reporte")
     content.append(Paragraph(title, title_style))
 
-    description_lines = get_report_description(report_type, from_date, to_date, warehouse_names)
+    description_lines = get_report_description(report_type, from_date, to_date, warehouse_names, tz)
     for line in description_lines[1:]:  # Skip title, already added
         content.append(Paragraph(line, desc_style))
 
@@ -776,7 +823,7 @@ def rows_to_pdf_response(
         table_row = []
         for header in filtered_headers:
             value = row.get(header)
-            text, color = _format_pdf_cell(value, header, report_type)
+            text, color = _format_pdf_cell(value, header, report_type, tz)
             table_row.append(text)
         table_data.append(table_row)
 
@@ -789,7 +836,7 @@ def rows_to_pdf_response(
             if value == "TOTALES:":
                 totals_row.append("TOTALES:")
             elif value:
-                text, _ = _format_pdf_cell(value, header, report_type)
+                text, _ = _format_pdf_cell(value, header, report_type, tz)
                 totals_row.append(text)
             else:
                 totals_row.append("")

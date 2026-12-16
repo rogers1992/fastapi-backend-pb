@@ -283,3 +283,37 @@ async def delete_purchase(
     db.delete(order)
     db.commit()
     return {"message": f"Purchase order #{order_id} deleted"}
+
+
+@router.patch("/{order_id}/void", response_model=OrderResponse)
+async def void_purchase(
+    order_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("purchases", "delete")),
+):
+    order = db.query(Order).filter(Order.id == order_id).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Purchase order not found")
+    if order.status != "received":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot void order that is {order.status}. Only received orders can be voided.",
+        )
+
+    product_ids = [item.product_id for item in order.order_items]
+    inv_rows = db.query(InventoryItem).filter(
+        InventoryItem.product_id.in_(product_ids),
+        InventoryItem.warehouse_id == order.warehouse_id,
+    ).all()
+    inv_map = {(i.product_id, i.warehouse_id): i for i in inv_rows}
+
+    for item in order.order_items:
+        inventory = inv_map.get((item.product_id, order.warehouse_id))
+        if inventory:
+            received = item.received_quantity if item.received_quantity is not None else item.quantity
+            inventory.quantity -= received
+
+    order.status = "cancelled"
+    db.commit()
+    db.refresh(order)
+    return order

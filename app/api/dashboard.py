@@ -71,8 +71,9 @@ async def get_top_products(
     limit: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("reports", "read")),
+    tz: str = Depends(get_user_timezone),
 ):
-    return top_products(db, current_user, from_date=from_date, to_date=to_date, warehouse_id=warehouse_id, limit=limit)
+    return top_products(db, current_user, from_date=from_date, to_date=to_date, warehouse_id=warehouse_id, limit=limit, tz=tz)
 
 
 @router.get("/top-customers", response_model=List[TopCustomerRow])
@@ -82,8 +83,9 @@ async def get_top_customers(
     limit: int = Query(10, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("reports", "read")),
+    tz: str = Depends(get_user_timezone),
 ):
-    return top_customers(db, from_date=from_date, to_date=to_date, limit=limit)
+    return top_customers(db, from_date=from_date, to_date=to_date, limit=limit, tz=tz)
 
 
 @router.get("/payment-methods", response_model=List[PaymentMethodRow])
@@ -93,5 +95,6 @@ async def get_payment_method_breakdown(
     warehouse_id: Optional[list[int]] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("reports", "read")),
+    tz: str = Depends(get_user_timezone),
 ):
-    return payment_method_breakdown(db, current_user, from_date=from_date, to_date=to_date, warehouse_id=warehouse_id)
+    return payment_method_breakdown(db, current_user, from_date=from_date, to_date=to_date, warehouse_id=warehouse_id, tz=tz)

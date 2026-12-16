@@ -53,14 +53,64 @@ def _apply_sales_visibility(query, user: User):
     return query
 
 
+def _local_day_start(d: date, user_tz: ZoneInfo) -> datetime:
+    """First instant of a local calendar day, expressed in UTC.
+
+    The database stores UTC in naive columns, so a "day" boundary has to
+    be anchored in the user's timezone and then converted to UTC before
+    it can be compared against `sale_date` / `order_date`.
+    """
+    return (
+        datetime.combine(d, datetime.min.time())
+        .replace(tzinfo=user_tz)
+        .astimezone(tz_module.utc)
+        .replace(tzinfo=None)
+    )
+
+
+def _local_wall_clock(column, tz: str):
+    """SQL expression: a UTC column rendered as a naive local wall clock.
+
+    The database stores UTC in naive columns, so the value has to be
+    tagged as UTC (`AT TIME ZONE 'UTC'`) before being shifted into the
+    user's timezone. The result is a naive timestamp holding the local
+    time of day, which `date_trunc` can then bucket by local calendar
+    day.
+
+    Note: Postgres' `timezone(zone, ts)` does the opposite — it reads
+    `ts` as local time in `zone` — so it cannot be used here.
+    """
+    return column.op("AT TIME ZONE")("UTC").op("AT TIME ZONE")(tz)
+
+
+def _utc_iso(value: Optional[datetime]) -> Optional[str]:
+    """Serialize a naive-UTC DB datetime with an explicit UTC marker.
+
+    Report rows are returned via `JSONResponse`, which bypasses the
+    `BaseSchema` serializer used by the rest of the API. That serializer
+    appends a "Z" suffix so browsers know the value is UTC; without it a
+    browser parses the timestamp as local time and renders the wrong day
+    (e.g. a sale made at 20:07 in America/La_Paz shows up as the next
+    calendar day).
+    """
+    if value is None:
+        return None
+    return value.replace(tzinfo=tz_module.utc).isoformat().replace("+00:00", "Z")
+
+
 def _coerce_range(
-    from_date: Optional[date], to_date: Optional[date]
+    from_date: Optional[date],
+    to_date: Optional[date],
+    tz: str = "America/La_Paz",
 ) -> Tuple[Optional[datetime], Optional[datetime]]:
-    """Normalize a date range to datetimes spanning full days."""
-    from_dt = datetime.combine(from_date, datetime.min.time()) if from_date else None
-    to_dt = None
-    if to_date:
-        to_dt = datetime.combine(to_date + timedelta(days=1), datetime.min.time())
+    """Normalize a date range to UTC datetimes spanning full local days.
+
+    `from_date` / `to_date` are calendar dates in the user's timezone,
+    so the boundaries are anchored at local midnight and converted to UTC.
+    """
+    user_tz = ZoneInfo(tz)
+    from_dt = _local_day_start(from_date, user_tz) if from_date else None
+    to_dt = _local_day_start(to_date + timedelta(days=1), user_tz) if to_date else None
     return from_dt, to_dt
 
 
@@ -278,23 +328,19 @@ def sales_trend(
     user_tz = ZoneInfo(tz)
     now_local = datetime.now(tz_module.utc).astimezone(user_tz)
 
-    from_dt, to_dt = _coerce_range(from_date, to_date)
+    from_dt, to_dt = _coerce_range(from_date, to_date, tz)
     if from_dt is None:
-        from_dt = datetime.combine(now_local.date() - timedelta(days=29), datetime.min.time())
+        from_dt = _local_day_start(now_local.date() - timedelta(days=29), user_tz)
     if to_dt is None:
-        to_dt = datetime.combine(now_local.date() + timedelta(days=1), datetime.min.time())
-
-    # Convert range boundaries to UTC for the DB query
-    from_utc = from_dt.replace(tzinfo=user_tz).astimezone(tz_module.utc).replace(tzinfo=None)
-    to_utc = to_dt.replace(tzinfo=user_tz).astimezone(tz_module.utc).replace(tzinfo=None)
+        to_dt = _local_day_start(now_local.date() + timedelta(days=1), user_tz)
 
     if period == "daily":
         # Truncate in user's timezone, then convert result back for display
-        bucket = func.timezone("UTC", func.date_trunc("day", func.timezone(tz, Sale.sale_date)))
+        bucket = func.date_trunc("day", _local_wall_clock(Sale.sale_date, tz))
     elif period == "weekly":
-        bucket = func.timezone("UTC", func.date_trunc("week", func.timezone(tz, Sale.sale_date)))
+        bucket = func.date_trunc("week", _local_wall_clock(Sale.sale_date, tz))
     else:
-        bucket = func.timezone("UTC", func.date_trunc("month", func.timezone(tz, Sale.sale_date)))
+        bucket = func.date_trunc("month", _local_wall_clock(Sale.sale_date, tz))
 
     q = (
         db.query(
@@ -303,7 +349,7 @@ def sales_trend(
             func.count(Sale.id).label("sales_count"),
         )
         .filter(Sale.status == "completed")
-        .filter(Sale.sale_date >= from_utc, Sale.sale_date < to_utc)
+        .filter(Sale.sale_date >= from_dt, Sale.sale_date < to_dt)
     )
     if warehouse_id:
         q = q.filter(Sale.warehouse_id.in_(warehouse_id))
@@ -409,8 +455,9 @@ def top_products(
     to_date: Optional[date] = None,
     warehouse_id: Optional[list[int]] = None,
     limit: int = 10,
+    tz: str = "America/La_Paz",
 ) -> List[dict]:
-    from_dt, to_dt = _coerce_range(from_date, to_date)
+    from_dt, to_dt = _coerce_range(from_date, to_date, tz)
     q = (
         db.query(
             Product.id,
@@ -451,8 +498,9 @@ def top_customers(
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
     limit: int = 10,
+    tz: str = "America/La_Paz",
 ) -> List[dict]:
-    from_dt, to_dt = _coerce_range(from_date, to_date)
+    from_dt, to_dt = _coerce_range(from_date, to_date, tz)
     q = (
         db.query(
             Customer.id,
@@ -497,8 +545,9 @@ def payment_method_breakdown(
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
     warehouse_id: Optional[list[int]] = None,
+    tz: str = "America/La_Paz",
 ) -> List[dict]:
-    from_dt, to_dt = _coerce_range(from_date, to_date)
+    from_dt, to_dt = _coerce_range(from_date, to_date, tz)
     q = (
         db.query(
             Sale.payment_method,
@@ -532,8 +581,10 @@ def sales_report(
     seller_id: Optional[int] = None,
     customer_id: Optional[int] = None,
     warehouse_id: Optional[list[int]] = None,
+    status: Optional[str] = None,
+    tz: str = "America/La_Paz",
 ) -> List[dict]:
-    from_dt, to_dt = _coerce_range(from_date, to_date)
+    from_dt, to_dt = _coerce_range(from_date, to_date, tz)
     q = (
         db.query(
             Sale.id,
@@ -566,8 +617,15 @@ def sales_report(
         .outerjoin(Customer, Customer.id == Sale.customer_id)
         .outerjoin(User, User.id == Sale.user_id)
         .outerjoin(Warehouse, Warehouse.id == Sale.warehouse_id)
-        .filter(Sale.status == "completed")
     )
+    # Default reports only realized (completed) sales; "all" opts into
+    # voided/cancelled ones so they stay reachable for auditing.
+    if status == "all":
+        pass
+    elif status:
+        q = q.filter(Sale.status == status)
+    else:
+        q = q.filter(Sale.status == "completed")
     if warehouse_id:
         q = q.filter(Sale.warehouse_id.in_(warehouse_id))
     if from_dt is not None:
@@ -588,7 +646,7 @@ def sales_report(
     return [
         {
             "sale_id": int(r[0]),
-            "sale_date": r[1].isoformat() if r[1] else None,
+            "sale_date": _utc_iso(r[1]),
             "customer_id": r[2],
             "customer_name": (f"{r[3]} {r[4]}".strip() if r[3] else None),
             "seller_id": r[5],
@@ -715,8 +773,9 @@ def purchases_report(
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
     status: Optional[str] = None,
+    tz: str = "America/La_Paz",
 ) -> List[dict]:
-    from_dt, to_dt = _coerce_range(from_date, to_date)
+    from_dt, to_dt = _coerce_range(from_date, to_date, tz)
     q = (
         db.query(
             Order.id,
@@ -746,8 +805,15 @@ def purchases_report(
         q = q.filter(Order.order_date >= from_dt)
     if to_dt is not None:
         q = q.filter(Order.order_date < to_dt)
-    if status:
+    # Default reports only received purchases (the ones that actually moved
+    # stock); "all" opts into pending and voided/cancelled orders so they
+    # stay reachable for auditing.
+    if status == "all":
+        pass
+    elif status:
         q = q.filter(Order.status == status)
+    else:
+        q = q.filter(Order.status == "received")
     rows = (
         q.group_by(
             Order.id, Order.order_date, Supplier.id, Supplier.name,
@@ -760,7 +826,7 @@ def purchases_report(
     return [
         {
             "order_id": int(r[0]),
-            "order_date": r[1].isoformat() if r[1] else None,
+            "order_date": _utc_iso(r[1]),
             "supplier_id": r[2],
             "supplier_name": r[3],
             "warehouse_id": r[4],
@@ -811,7 +877,7 @@ def customers_report(db: Session) -> List[dict]:
             "loyalty_points": int(r[7] or 0) if r[7] is not None else None,
             "orders": int(r[8] or 0),
             "total_spent": _row_num(r[9]),
-            "last_sale_date": r[10].isoformat() if r[10] else None,
+            "last_sale_date": _utc_iso(r[10]),
         }
         for r in rows
     ]
@@ -822,8 +888,9 @@ def products_report(
     user: User,
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
+    tz: str = "America/La_Paz",
 ) -> List[dict]:
-    from_dt, to_dt = _coerce_range(from_date, to_date)
+    from_dt, to_dt = _coerce_range(from_date, to_date, tz)
     # Per-product aggregate joined to inventory sum
     inv_subq = (
         db.query(
@@ -888,6 +955,7 @@ def profit_report(
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
     warehouse_id: Optional[list[int]] = None,
+    tz: str = "America/La_Paz",
 ) -> List[dict]:
     """Per-product gross profit using historical COGS.
 
@@ -896,7 +964,7 @@ def profit_report(
     cost otherwise. Products with sales but no recorded purchases report
     COGS=0 (margin=100%, flagged in UI as needing cost data).
     """
-    from_dt, to_dt = _coerce_range(from_date, to_date)
+    from_dt, to_dt = _coerce_range(from_date, to_date, tz)
 
     # Pre-computed latest unit_cost per product (window function, O(N) instead of O(N*M))
     retail_cost_cte = _latest_cost_cte(db)
@@ -966,29 +1034,37 @@ def profit_summary_report(
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
     warehouse_id: Optional[list[int]] = None,
+    tz: str = "America/La_Paz",
 ) -> List[dict]:
     """Time-series gross profit summary grouped by day/week/month.
 
     Uses the same historical COGS logic as profit_report(): the latest
     received purchase order unit_cost, selecting wholesale cost when the
     sale item was wholesale, and retail cost otherwise.
+
+    Timezone-aware: day/week/month boundaries and buckets are computed in
+    the user's local timezone so each bucket is the correct local day.
     """
     period = (period or "daily").lower()
     if period not in {"daily", "weekly", "monthly"}:
         period = "daily"
 
-    from_dt, to_dt = _coerce_range(from_date, to_date)
+    user_tz = ZoneInfo(tz)
+    now_local = datetime.now(tz_module.utc).astimezone(user_tz)
+
+    from_dt, to_dt = _coerce_range(from_date, to_date, tz)
     if from_dt is None:
-        from_dt = datetime.combine(date.today() - timedelta(days=29), datetime.min.time())
+        from_dt = _local_day_start(now_local.date() - timedelta(days=29), user_tz)
     if to_dt is None:
-        to_dt = datetime.combine(date.today() + timedelta(days=1), datetime.min.time())
+        to_dt = _local_day_start(now_local.date() + timedelta(days=1), user_tz)
 
     if period == "daily":
-        bucket = func.date_trunc("day", Sale.sale_date)
+        # Truncate in user's timezone, then convert result back for display
+        bucket = func.date_trunc("day", _local_wall_clock(Sale.sale_date, tz))
     elif period == "weekly":
-        bucket = func.date_trunc("week", Sale.sale_date)
+        bucket = func.date_trunc("week", _local_wall_clock(Sale.sale_date, tz))
     else:
-        bucket = func.date_trunc("month", Sale.sale_date)
+        bucket = func.date_trunc("month", _local_wall_clock(Sale.sale_date, tz))
 
     # Pre-computed latest unit_cost per product (window function, O(N) instead of O(N*M))
     retail_cost_cte = _latest_cost_cte(db)
@@ -1047,6 +1123,7 @@ def abc_report(
     user: User,
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
+    tz: str = "America/La_Paz",
 ) -> List[dict]:
     """ABC classification by revenue contribution (Pareto).
 
@@ -1054,7 +1131,7 @@ def abc_report(
     B: cumulative revenue <= 95% of total.
     C: remainder (bottom 5%).
     """
-    from_dt, to_dt = _coerce_range(from_date, to_date)
+    from_dt, to_dt = _coerce_range(from_date, to_date, tz)
     q = (
         db.query(
             Product.id,
@@ -1113,14 +1190,19 @@ def abc_report(
 def slow_moving_report(
     db: Session,
     threshold_days: int = 90,
+    tz: str = "America/La_Paz",
 ) -> List[dict]:
     """Inventory rows with stock but no (or stale) sales activity.
 
     A product+warehouse row is slow-moving if either it has never been sold
     (last_sale_date IS NULL) or `days_since_last_sale >= threshold_days`.
     No vendedor visibility filter — this is pure inventory data.
+
+    "Today" is the user's local day, so `days_since_last_sale` matches the
+    dates shown in the sales table.
     """
-    today = date.today()
+    user_tz = ZoneInfo(tz)
+    today = datetime.now(tz_module.utc).astimezone(user_tz).date()
 
     last_sale_subq = (
         db.query(
@@ -1159,8 +1241,10 @@ def slow_moving_report(
         last_sale = r[6]
         days_since: Optional[int] = None
         if last_sale is not None:
-            days_since = (today - last_sale.date()).days if hasattr(last_sale, "date") else (today - last_sale).days
-
+            # last_sale is a naive UTC value; convert it to the user's local
+            # day so "days since last sale" matches the dates shown in the UI.
+            local_last_sale = last_sale.replace(tzinfo=tz_module.utc).astimezone(user_tz)
+            days_since = (today - local_last_sale.date()).days
         is_slow = last_sale is None or days_since is None or days_since >= threshold_days
         if not is_slow:
             continue
@@ -1174,7 +1258,7 @@ def slow_moving_report(
             "category_name": r[3],
             "warehouse_name": r[4],
             "quantity": qty,
-            "last_sale_date": last_sale.isoformat() if last_sale else None,
+            "last_sale_date": _utc_iso(last_sale),
             "days_since_last_sale": days_since,
             "stock_value": _row_num(qty * unit_price),
         })
@@ -1186,13 +1270,14 @@ def sellers_report(
     user: User,
     from_date: Optional[date] = None,
     to_date: Optional[date] = None,
+    tz: str = "America/La_Paz",
 ) -> List[dict]:
     """Per-seller aggregate: sales_count, units_sold, revenue, avg_ticket, tax.
 
     Only users with at least 1 sale in range appear (Q2 decision). A
     vendedor user only ever sees their own row (Q6 defensive filter).
     """
-    from_dt, to_dt = _coerce_range(from_date, to_date)
+    from_dt, to_dt = _coerce_range(from_date, to_date, tz)
 
     # Pre-aggregate quantities per sale so the JOIN does not multiply
     # Sale.total_amount / Sale.tax_amount across multiple items.
